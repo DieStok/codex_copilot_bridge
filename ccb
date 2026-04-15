@@ -1,0 +1,469 @@
+#!/usr/bin/env bash
+# codex-copilot-bridge (ccb) — CLI tool for Linux
+# Routes OpenAI Codex requests through your GitHub Copilot subscription.
+# Usage: ccb <command>
+#   ccb login        — Authenticate with GitHub (device flow)
+#   ccb on           — Switch Codex to use Copilot backend + start proxy
+#   ccb off          — Restore original Codex config (stop proxy if running)
+#   ccb status       — Show current state
+#   ccb proxy        — Run the proxy in foreground (used internally)
+#   ccb logout       — Remove saved GitHub token and restore config
+
+set -euo pipefail
+
+# ─── Paths ─────────────────────────────────────────────────────────────────
+CCB_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ccb"
+CODEX_DIR="$HOME/.codex"
+SESSION_FILE="$CCB_DIR/session.json"
+PID_FILE="$CCB_DIR/proxy.pid"
+LOG_FILE="$CCB_DIR/proxy.log"
+
+CODEX_AUTH="$CODEX_DIR/auth.json"
+CODEX_CONFIG="$CODEX_DIR/config.toml"
+
+PROXY_PORT=18921
+GITHUB_CLIENT_ID="Iv1.b507a08c87ecfe98"
+COPILOT_API="api.githubcopilot.com"
+
+# ─── Colors ────────────────────────────────────────────────────────────────
+if [[ -t 1 ]]; then
+  RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'
+  CYAN='\033[0;36m'; BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
+else
+  RED=''; GREEN=''; YELLOW=''; CYAN=''; BOLD=''; DIM=''; RESET=''
+fi
+
+info()  { echo -e "${CYAN}▸${RESET} $*"; }
+ok()    { echo -e "${GREEN}✔${RESET} $*"; }
+warn()  { echo -e "${YELLOW}⚠${RESET} $*"; }
+err()   { echo -e "${RED}✖${RESET} $*" >&2; }
+die()   { err "$@"; exit 1; }
+
+# ─── Dependency checks ────────────────────────────────────────────────────
+check_deps() {
+  local missing=()
+  for cmd in curl jq node; do
+    command -v "$cmd" &>/dev/null || missing+=("$cmd")
+  done
+  if (( ${#missing[@]} > 0 )); then
+    err "Missing required tools: ${missing[*]}"
+    echo -e "  Install them via conda, module load, or your package manager."
+    echo -e "  Examples:"
+    echo -e "    ${DIM}conda install -c conda-forge ${missing[*]}${RESET}"
+    echo -e "    ${DIM}module load ${missing[*]}${RESET}"
+    exit 1
+  fi
+}
+
+# ─── Session helpers ───────────────────────────────────────────────────────
+mkdir -p "$CCB_DIR" "$CODEX_DIR"
+
+save_session() {
+  # $1 = github_token, $2 = username
+  cat > "$SESSION_FILE" <<-ENDJSON
+{
+  "github_token": "$1",
+  "username": "$2"
+}
+ENDJSON
+  chmod 600 "$SESSION_FILE"
+}
+
+load_session() {
+  # Sets GH_TOKEN and GH_USER
+  GH_TOKEN="" GH_USER=""
+  if [[ -f "$SESSION_FILE" ]]; then
+    GH_TOKEN=$(jq -r '.github_token // empty' "$SESSION_FILE" 2>/dev/null || true)
+    GH_USER=$(jq -r '.username // empty' "$SESSION_FILE" 2>/dev/null || true)
+  fi
+}
+
+# ─── Verify token + fetch username ─────────────────────────────────────────
+verify_and_save_token() {
+  local token="$1"
+
+  # Fetch username to confirm the token is valid
+  local user_resp username http_code
+  http_code=$(curl -s -o /tmp/ccb_user.json -w '%{http_code}' \
+    -H "Authorization: token $token" \
+    -H "User-Agent: ccb/1.0" "https://api.github.com/user")
+
+  if [[ "$http_code" != "200" ]]; then
+    rm -f /tmp/ccb_user.json
+    die "Token validation failed (HTTP $http_code). Is the token valid?"
+  fi
+
+  username=$(jq -r '.login // "unknown"' /tmp/ccb_user.json)
+  rm -f /tmp/ccb_user.json
+
+  # Verify Copilot access
+  local copilot_status
+  copilot_status=$(curl -s -o /dev/null -w '%{http_code}' \
+    -H "Authorization: token $token" \
+    -H "User-Agent: GitHubCopilotChat/0.38.2" \
+    -H "Editor-Version: vscode/1.110.1" \
+    "https://api.github.com/copilot_internal/v2/token")
+
+  if [[ "$copilot_status" != "200" ]]; then
+    warn "GitHub auth succeeded but Copilot token endpoint returned $copilot_status."
+    warn "Make sure this account has an active Copilot subscription."
+  else
+    ok "Copilot access confirmed"
+  fi
+
+  save_session "$token" "$username"
+  ok "Logged in as ${BOLD}$username${RESET}"
+}
+
+# ─── GitHub login ──────────────────────────────────────────────────────────
+# Supports three modes:
+#   ccb login               — device flow (works headless, paste URL on any device)
+#   ccb login --token PAT   — use an existing GitHub token directly
+#   ccb login --gh           — grab token from gh CLI (if installed & authenticated)
+cmd_login() {
+  local mode="device" explicit_token=""
+
+  # Parse login flags
+  shift_args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --token)  mode="token"; explicit_token="${2:-}"; shift 2 || die "--token requires a value" ;;
+      --gh)     mode="gh"; shift ;;
+      *)        shift ;;
+    esac
+  done
+
+  # Check if already logged in
+  load_session
+  if [[ -n "$GH_TOKEN" ]]; then
+    local status
+    status=$(curl -s -o /dev/null -w '%{http_code}' \
+      -H "Authorization: token $GH_TOKEN" \
+      -H "User-Agent: ccb/1.0" \
+      "https://api.github.com/user")
+    if [[ "$status" == "200" ]]; then
+      ok "Already logged in as ${BOLD}$GH_USER${RESET}"
+      info "Run ${BOLD}ccb logout${RESET} first to switch accounts."
+      return 0
+    else
+      warn "Saved token expired/revoked. Re-authenticating…"
+      rm -f "$SESSION_FILE"
+    fi
+  fi
+
+  case "$mode" in
+    # ── Direct token ──
+    token)
+      [[ -z "$explicit_token" ]] && die "Usage: ccb login --token <GITHUB_TOKEN>"
+      info "Validating provided token…"
+      verify_and_save_token "$explicit_token"
+      ;;
+
+    # ── gh CLI ──
+    gh)
+      if ! command -v gh &>/dev/null; then
+        die "gh CLI not found. Install it or use ${BOLD}ccb login --token <PAT>${RESET} instead."
+      fi
+      info "Extracting token from gh CLI…"
+      local gh_token
+      gh_token=$(gh auth token 2>/dev/null || true)
+      [[ -z "$gh_token" ]] && die "gh CLI has no token. Run ${BOLD}gh auth login${RESET} first."
+      verify_and_save_token "$gh_token"
+      ;;
+
+    # ── Device flow (default, fully headless) ──
+    device)
+      info "Starting GitHub device-flow authentication…"
+      info "(No local browser needed — open the URL on any device.)"
+      echo ""
+
+      local resp
+      resp=$(curl -s -X POST "https://github.com/login/device/code" \
+        -H "Accept: application/json" \
+        -d "client_id=$GITHUB_CLIENT_ID&scope=read:user")
+
+      local device_code user_code verification_uri interval
+      device_code=$(echo "$resp" | jq -r '.device_code')
+      user_code=$(echo "$resp" | jq -r '.user_code')
+      verification_uri=$(echo "$resp" | jq -r '.verification_uri')
+      interval=$(echo "$resp" | jq -r '.interval // 5')
+
+      if [[ -z "$device_code" || "$device_code" == "null" ]]; then
+        die "Failed to start device flow. GitHub response:\n$resp"
+      fi
+
+      echo -e "  ┌─────────────────────────────────────────────┐"
+      echo -e "  │                                             │"
+      echo -e "  │  On your phone/laptop, open:                │"
+      echo -e "  │    ${BOLD}${verification_uri}${RESET}       │"
+      echo -e "  │                                             │"
+      echo -e "  │  Enter code:  ${YELLOW}${BOLD}${user_code}${RESET}                      │"
+      echo -e "  │                                             │"
+      echo -e "  └─────────────────────────────────────────────┘"
+      echo ""
+      info "Waiting for you to authorize on the other device…"
+
+      local access_token=""
+      while true; do
+        sleep "$interval"
+        local poll
+        poll=$(curl -s -X POST "https://github.com/login/oauth/access_token" \
+          -H "Accept: application/json" \
+          -d "client_id=$GITHUB_CLIENT_ID&device_code=$device_code&grant_type=urn:ietf:params:oauth:grant-type:device_code")
+
+        access_token=$(echo "$poll" | jq -r '.access_token // empty')
+        if [[ -n "$access_token" ]]; then
+          break
+        fi
+
+        local poll_error
+        poll_error=$(echo "$poll" | jq -r '.error // empty')
+        case "$poll_error" in
+          authorization_pending) printf "." ;;
+          slow_down) interval=$((interval + 5)); printf "." ;;
+          expired_token) echo ""; die "Device code expired. Run ${BOLD}ccb login${RESET} again." ;;
+          *) echo ""; die "Auth error: $poll_error" ;;
+        esac
+      done
+      echo ""
+
+      verify_and_save_token "$access_token"
+      ;;
+  esac
+}
+
+# ─── Config: switch ON (Codex → Copilot) ──────────────────────────────────
+cmd_on() {
+  load_session
+  [[ -z "$GH_TOKEN" ]] && die "Not logged in. Run ${BOLD}ccb login${RESET} first."
+
+  # Back up existing config (only if no backup already)
+  if [[ -f "$CODEX_AUTH" && ! -f "$CODEX_AUTH.ccb-bak" ]]; then
+    cp "$CODEX_AUTH" "$CODEX_AUTH.ccb-bak"
+  fi
+  if [[ -f "$CODEX_CONFIG" && ! -f "$CODEX_CONFIG.ccb-bak" ]]; then
+    cp "$CODEX_CONFIG" "$CODEX_CONFIG.ccb-bak"
+  fi
+
+  # Write auth.json
+  echo '{ "OPENAI_API_KEY": "PROXY_MANAGED" }' > "$CODEX_AUTH"
+
+  # Build config.toml — preserve user sections but inject bridge provider
+  local existing_sections=""
+  if [[ -f "$CODEX_CONFIG.ccb-bak" ]]; then
+    # Keep everything except model_provider line, base_url with 127.0.0.1,
+    # and the copilot-bridge section
+    existing_sections=$(awk '
+      /^\s*\[model_providers\.copilot-bridge\]/ { skip=1; next }
+      /^\s*\[/ { skip=0 }
+      skip { next }
+      /^\s*model_provider\s*=/ { next }
+      /^\s*base_url\s*=.*127\.0\.0\.1/ { next }
+      { print }
+    ' "$CODEX_CONFIG.ccb-bak")
+  fi
+
+  cat > "$CODEX_CONFIG" <<-EOF
+model_provider = "copilot-bridge"
+$existing_sections
+
+[model_providers.copilot-bridge]
+name = "Copilot Bridge"
+base_url = "http://127.0.0.1:${PROXY_PORT}/v1"
+env_key = "OPENAI_API_KEY"
+wire_api = "responses"
+EOF
+
+  # Clean up excessive blank lines
+  sed -i '/^$/N;/^\n$/d' "$CODEX_CONFIG"
+
+  ok "Codex config switched to Copilot backend"
+
+  # Start proxy if not already running
+  start_proxy
+  ok "Bridge is active. Open a ${BOLD}new terminal${RESET} and run ${BOLD}codex${RESET} as usual."
+  echo ""
+  info "To switch back:  ${BOLD}ccb off${RESET}"
+}
+
+# ─── Config: switch OFF (restore original) ────────────────────────────────
+cmd_off() {
+  stop_proxy
+
+  if [[ -f "$CODEX_AUTH.ccb-bak" ]]; then
+    mv "$CODEX_AUTH.ccb-bak" "$CODEX_AUTH"
+  elif [[ -f "$CODEX_AUTH" ]]; then
+    local content
+    content=$(cat "$CODEX_AUTH")
+    if [[ "$content" == *"PROXY_MANAGED"* ]]; then
+      rm "$CODEX_AUTH"
+    fi
+  fi
+
+  if [[ -f "$CODEX_CONFIG.ccb-bak" ]]; then
+    mv "$CODEX_CONFIG.ccb-bak" "$CODEX_CONFIG"
+  elif [[ -f "$CODEX_CONFIG" ]]; then
+    # Only delete if it's ours
+    if grep -q "copilot-bridge" "$CODEX_CONFIG" 2>/dev/null; then
+      rm "$CODEX_CONFIG"
+    fi
+  fi
+
+  ok "Codex config restored to original (OpenAI direct)"
+}
+
+# ─── Proxy management ─────────────────────────────────────────────────────
+start_proxy() {
+  # Check if already running
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid=$(cat "$PID_FILE")
+    if kill -0 "$pid" 2>/dev/null; then
+      info "Proxy already running (PID $pid)"
+      return 0
+    fi
+    rm -f "$PID_FILE"
+  fi
+
+  # Check port isn't taken
+  if command -v ss &>/dev/null; then
+    if ss -tlnp 2>/dev/null | grep -q ":${PROXY_PORT} "; then
+      warn "Port $PROXY_PORT already in use. Another proxy instance?"
+      return 0
+    fi
+  fi
+
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+  info "Starting proxy on port $PROXY_PORT …"
+  GH_TOKEN="$GH_TOKEN" nohup node "$script_dir/proxy.js" \
+    >> "$LOG_FILE" 2>&1 &
+  local pid=$!
+  echo "$pid" > "$PID_FILE"
+
+  # Wait briefly to confirm it started
+  sleep 0.5
+  if kill -0 "$pid" 2>/dev/null; then
+    ok "Proxy running (PID $pid), log: $LOG_FILE"
+  else
+    err "Proxy failed to start. Check $LOG_FILE"
+    cat "$LOG_FILE" | tail -5 >&2
+    return 1
+  fi
+}
+
+stop_proxy() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid=$(cat "$PID_FILE")
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null
+      info "Proxy stopped (PID $pid)"
+    fi
+    rm -f "$PID_FILE"
+  fi
+}
+
+# ─── Status ────────────────────────────────────────────────────────────────
+cmd_status() {
+  load_session
+
+  echo ""
+  echo -e "${BOLD}  Codex Copilot Bridge — Status${RESET}"
+  echo -e "  ─────────────────────────────"
+
+  # Auth
+  if [[ -n "$GH_TOKEN" ]]; then
+    echo -e "  GitHub:   ${GREEN}logged in${RESET} as ${BOLD}$GH_USER${RESET}"
+  else
+    echo -e "  GitHub:   ${DIM}not logged in${RESET}"
+  fi
+
+  # Proxy
+  local proxy_running=false
+  if [[ -f "$PID_FILE" ]]; then
+    local pid; pid=$(cat "$PID_FILE")
+    if kill -0 "$pid" 2>/dev/null; then
+      echo -e "  Proxy:    ${GREEN}running${RESET} on :$PROXY_PORT (PID $pid)"
+      proxy_running=true
+    else
+      echo -e "  Proxy:    ${DIM}dead (stale PID file)${RESET}"
+      rm -f "$PID_FILE"
+    fi
+  else
+    echo -e "  Proxy:    ${DIM}stopped${RESET}"
+  fi
+
+  # Config mode
+  if [[ -f "$CODEX_CONFIG" ]] && grep -q "copilot-bridge" "$CODEX_CONFIG" 2>/dev/null; then
+    echo -e "  Codex:    ${GREEN}→ Copilot${RESET} (bridged)"
+    if [[ "$proxy_running" == false ]]; then
+      warn "Config points to bridge but proxy is not running!"
+    fi
+  elif [[ -f "$CODEX_CONFIG" ]]; then
+    echo -e "  Codex:    → OpenAI (direct)"
+  else
+    echo -e "  Codex:    ${DIM}no config${RESET}"
+  fi
+
+  echo ""
+}
+
+# ─── Logout ────────────────────────────────────────────────────────────────
+cmd_logout() {
+  cmd_off 2>/dev/null || true
+  rm -f "$SESSION_FILE"
+  ok "Logged out. GitHub token removed."
+}
+
+# ─── Proxy foreground (called by start_proxy via nohup) ────────────────────
+cmd_proxy() {
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  load_session
+  [[ -z "$GH_TOKEN" ]] && die "No session found."
+  exec GH_TOKEN="$GH_TOKEN" node "$script_dir/proxy.js"
+}
+
+# ─── Main ──────────────────────────────────────────────────────────────────
+main() {
+  check_deps
+
+  local cmd="${1:-help}"
+  case "$cmd" in
+    login)   cmd_login "$@" ;;
+    on)      cmd_on ;;
+    off)     cmd_off ;;
+    status)  cmd_status ;;
+    proxy)   cmd_proxy ;;
+    logout)  cmd_logout ;;
+    help|-h|--help)
+      echo ""
+      echo -e "${BOLD}ccb${RESET} — Codex Copilot Bridge"
+      echo ""
+      echo -e "  Route OpenAI Codex CLI through your GitHub Copilot subscription."
+      echo ""
+      echo -e "  ${BOLD}Usage:${RESET}"
+      echo -e "    ccb login              Device-flow auth (open URL on any device)"
+      echo -e "    ccb login --gh         Use token from gh CLI (if installed)"
+      echo -e "    ccb login --token PAT  Use an explicit GitHub token"
+      echo -e "    ccb on                 Switch Codex to Copilot + start proxy"
+      echo -e "    ccb off                Restore original config + stop proxy"
+      echo -e "    ccb status             Show current state"
+      echo -e "    ccb logout             Remove saved token and restore config"
+      echo ""
+      echo -e "  ${BOLD}Quickstart (headless/HPC):${RESET}"
+      echo -e "    ccb login              ${DIM}# shows URL+code — open on your phone${RESET}"
+      echo -e "    ccb on                 ${DIM}# switch to Copilot${RESET}"
+      echo -e "    codex                  ${DIM}# use as normal${RESET}"
+      echo -e "    ccb off                ${DIM}# switch back to OpenAI${RESET}"
+      echo ""
+      ;;
+    *)
+      die "Unknown command: $cmd\nRun ${BOLD}ccb help${RESET} for usage."
+      ;;
+  esac
+}
+
+main "$@"
